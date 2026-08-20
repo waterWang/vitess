@@ -71,6 +71,11 @@ type (
 		// Note: This is stored in the Go wrapper, not in the protobuf Session.
 		targetTabletAlias *topodatapb.TabletAlias
 
+		// setVarComment caches the rendered SET_VAR query hint content derived from
+		// SystemVariables; invalidated whenever a system variable changes.
+		setVarComment      string
+		setVarCommentBuilt bool
+
 		*vtgatepb.Session
 	}
 
@@ -661,6 +666,53 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 		session.SystemVariables = make(map[string]string)
 	}
 	session.SystemVariables[name] = expr
+	session.setVarCommentBuilt = false
+}
+
+// SetVarComment returns the SET_VAR query hint content for the session's system
+// variables, e.g. `SET_VAR(sql_mode = '...') SET_VAR(sql_safe_updates = 1)`. The result
+// is cached until a system variable changes, and variables are rendered in sorted order
+// so the comment — and everything derived from it, like plan cache keys — is
+// deterministic.
+func (session *SafeSession) SetVarComment() string {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.setVarCommentBuilt {
+		return session.setVarComment
+	}
+	var keys []string
+	for k := range session.SystemVariables {
+		if sysvars.IsVitessAware(k) || !sysvars.SupportsSetVar(k) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var buf strings.Builder
+	size := 0
+	for _, k := range keys {
+		size += len("SET_VAR( = ) ") + len(k) + len(session.SystemVariables[k])
+	}
+	buf.Grow(size)
+	for i, k := range keys {
+		v := session.SystemVariables[k]
+		if k == sysvars.SQLMode.Name && v == "''" {
+			// SET_VAR(sql_mode, '') is not accepted by MySQL, giving a warning:
+			// | Warning | 1064 | Optimizer hint syntax error near ''') */
+			v = "' '"
+		}
+		if i > 0 {
+			buf.WriteByte(' ')
+		}
+		buf.WriteString("SET_VAR(")
+		buf.WriteString(k)
+		buf.WriteString(" = ")
+		buf.WriteString(v)
+		buf.WriteByte(')')
+	}
+	session.setVarComment = buf.String()
+	session.setVarCommentBuilt = true
+	return session.setVarComment
 }
 
 // GetSystemVariables takes a visitor function that will receive each MySQL system variable in the session.
@@ -698,6 +750,7 @@ func (session *SafeSession) SeedSQLMode(defaultSQLMode string, canUseSetVar bool
 	}
 	if _, ok := session.SystemVariables[sysvars.SQLMode.Name]; !ok {
 		session.SystemVariables[sysvars.SQLMode.Name] = sqltypes.EncodeStringSQL(defaultSQLMode)
+		session.setVarCommentBuilt = false
 	}
 	if !canUseSetVar {
 		session.Session.InReservedConn = true

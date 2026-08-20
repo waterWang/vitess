@@ -47,7 +47,6 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
-	"vitess.io/vitess/go/vt/sysvars"
 	"vitess.io/vitess/go/vt/topo"
 	topoprotopb "vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools"
@@ -270,19 +269,7 @@ func (vc *VCursorImpl) GetSafeSession() *SafeSession {
 }
 
 func (vc *VCursorImpl) PrepareSetVarComment() string {
-	var res []string
-	vc.Session().GetSystemVariables(func(k, v string) {
-		if sysvars.SupportsSetVar(k) {
-			if k == sysvars.SQLMode.Name && v == "''" {
-				// SET_VAR(sql_mode, '') is not accepted by MySQL, giving a warning:
-				// | Warning | 1064 | Optimizer hint syntax error near ''') */
-				v = "' '"
-			}
-			res = append(res, fmt.Sprintf("SET_VAR(%s = %s)", k, v))
-		}
-	})
-
-	return strings.Join(res, " ")
+	return vc.SafeSession.SetVarComment()
 }
 
 func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
