@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"vitess.io/vitess/go/mysql/datetime"
+	"vitess.io/vitess/go/mysql/sqlmode"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -696,10 +697,13 @@ func (session *SafeSession) SetVarComment() string {
 	buf.Grow(size)
 	for i, k := range keys {
 		v := session.SystemVariables[k]
-		if k == sysvars.SQLMode.Name && v == "''" {
-			// SET_VAR(sql_mode, '') is not accepted by MySQL, giving a warning:
-			// | Warning | 1064 | Optimizer hint syntax error near ''') */
-			v = "' '"
+		if k == sysvars.SQLMode.Name {
+			v = transportSQLMode(v)
+			if v == "''" {
+				// SET_VAR(sql_mode, '') is not accepted by MySQL, giving a warning:
+				// | Warning | 1064 | Optimizer hint syntax error near ''') */
+				v = "' '"
+			}
 		}
 		if i > 0 {
 			buf.WriteByte(' ')
@@ -735,6 +739,26 @@ func (session *SafeSession) HasSystemVariables() (found bool) {
 		found = true
 	})
 	return
+}
+
+// transportSQLMode returns the sql_mode value to send to a backend: the session's value
+// with lexer modes stripped, unconditionally. The session's sql_mode governs how the
+// *client's* SQL is interpreted; queries sent to a backend are always serialized in
+// vtgate's canonical, default-lexer format, so the backend must never parse them under a
+// lexer mode (see sqlmode.LexerModes). Keeping this contract independent of what the
+// session holds is what allows lexer modes to be supported for incoming queries later —
+// as a pure parser change — without backend query serialization ever becoming mode-aware.
+// A value that does not decode or parse is returned unchanged.
+func transportSQLMode(encoded string) string {
+	raw, err := sqltypes.DecodeStringSQL(encoded)
+	if err != nil {
+		return encoded
+	}
+	mode, err := sqlmode.Parse(raw)
+	if err != nil {
+		return encoded
+	}
+	return sqltypes.EncodeStringSQL(mode.Expand().WithoutLexerModes().String())
 }
 
 // SeedSQLMode initializes the session's sql_mode with the given default when the session
@@ -848,6 +872,9 @@ func (session *SafeSession) SetPreQueries() []string {
 	var keys []string
 	sysVars := make(map[string]string)
 	session.GetSystemVariables(func(k string, v string) {
+		if k == sysvars.SQLMode.Name {
+			v = transportSQLMode(v)
+		}
 		keys = append(keys, k)
 		sysVars[k] = v
 	})

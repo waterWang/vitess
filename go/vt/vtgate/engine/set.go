@@ -103,15 +103,20 @@ type (
 	}
 )
 
-// unsupportedSQLModes are the sql_mode values that change how MySQL parses queries in ways
-// the Vitess parser does not support. ANSI is listed first so that the combination mode is
-// reported under its own name rather than that of one of its members.
+// unsupportedSQLModes are the sql_mode values that change how SQL text is interpreted —
+// the Vitess parser either does not support them (ANSI_QUOTES, NO_BACKSLASH_ESCAPES,
+// PIPES_AS_CONCAT, REAL_AS_FLOAT, and the ANSI combination) or does not honor them
+// (IGNORE_SPACE, HIGH_NOT_PRECEDENCE). This is the same set as sqlmode.LexerModes; ANSI is
+// listed first so that the combination mode is reported under its own name rather than
+// that of one of its members.
 var unsupportedSQLModes = []sqlmode.Mode{
 	sqlmode.Ansi,
 	sqlmode.AnsiQuotes,
 	sqlmode.NoBackslashEscapes,
 	sqlmode.PipesAsConcat,
 	sqlmode.RealAsFloat,
+	sqlmode.IgnoreSpace,
+	sqlmode.HighNotPrecedence,
 }
 
 // ValidateSQLModeValue parses and validates an sql_mode assignment value the way MySQL does,

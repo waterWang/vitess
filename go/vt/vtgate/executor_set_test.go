@@ -671,7 +671,37 @@ func TestSQLModeFlag(t *testing.T) {
 	require.NoError(t, f.Set("TRADITIONAL"))
 	assert.Equal(t, "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION", f.String())
 	require.EqualError(t, f.Set("NO_BACKSLASH_ESCAPES"), "setting the NO_BACKSLASH_ESCAPES sql_mode is unsupported")
+	require.EqualError(t, f.Set("IGNORE_SPACE"), "setting the IGNORE_SPACE sql_mode is unsupported")
 	require.EqualError(t, f.Set("BOGUS"), "Variable 'sql_mode' can't be set to the value of 'BOGUS'")
+}
+
+func TestSQLModeLexerModesNotSentToBackends(t *testing.T) {
+	executor, _, _, lookup, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+
+	// setting a mode that changes how SQL text is interpreted is rejected outright
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{EnableSystemSettings: true, TargetString: KsTestUnsharded})
+	_, err := executorExecSession(ctx, executor, session, "set sql_mode = 'IGNORE_SPACE,STRICT_TRANS_TABLES'", nil)
+	require.EqualError(t, err, "setting the IGNORE_SPACE sql_mode is unsupported")
+	_, err = executorExecSession(ctx, executor, session, "set sql_mode = 'HIGH_NOT_PRECEDENCE'", nil)
+	require.EqualError(t, err, "setting the HIGH_NOT_PRECEDENCE sql_mode is unsupported")
+
+	// a hand-crafted session (gRPC clients own their proto) can still carry lexer modes:
+	// the session reports them, but they are never sent to the backends, which only
+	// receive vtgate's canonically-formatted queries
+	session = econtext.NewAutocommitSession(&vtgatepb.Session{
+		EnableSystemSettings: true,
+		TargetString:         KsTestUnsharded,
+		SystemVariables:      map[string]string{"sql_mode": "'IGNORE_SPACE,STRICT_TRANS_TABLES'"},
+	})
+	qr, err := executorExecSession(ctx, executor, session, "select @@sql_mode", nil)
+	require.NoError(t, err)
+	require.Nil(t, lookup.Queries)
+	assert.Equal(t, `[[VARCHAR("IGNORE_SPACE,STRICT_TRANS_TABLES")]]`, fmt.Sprintf("%v", qr.Rows))
+
+	_, err = executorExecSession(ctx, executor, session, "select id from main1", nil)
+	require.NoError(t, err)
+	require.Len(t, lookup.Queries, 1)
+	assert.Equal(t, "select /*+ SET_VAR(sql_mode = 'STRICT_TRANS_TABLES') */ id from main1", lookup.Queries[0].Sql)
 }
 
 func TestSessionDefaultSQLMode(t *testing.T) {

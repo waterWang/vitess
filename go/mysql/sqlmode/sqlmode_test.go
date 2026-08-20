@@ -157,3 +157,17 @@ func TestString(t *testing.T) {
 		"REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,NOT_USED,ONLY_FULL_GROUP_BY,NO_UNSIGNED_SUBTRACTION,NO_DIR_IN_CREATE,ANSI,NO_AUTO_VALUE_ON_ZERO,NO_BACKSLASH_ESCAPES,STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ALLOW_INVALID_DATES,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,HIGH_NOT_PRECEDENCE,NO_ENGINE_SUBSTITUTION,PAD_CHAR_TO_FULL_LENGTH,TIME_TRUNCATE_FRACTIONAL",
 		all.String())
 }
+
+func TestWithoutLexerModes(t *testing.T) {
+	// modes that only affect runtime semantics pass through untouched
+	runtime := StrictTransTables | NoZeroDate | OnlyFullGroupBy | NoEngineSubstitution
+	assert.Equal(t, runtime, runtime.WithoutLexerModes())
+
+	// modes that change how MySQL interprets SQL text are stripped
+	assert.Equal(t, StrictTransTables, (StrictTransTables | IgnoreSpace).WithoutLexerModes())
+	assert.Equal(t, StrictTransTables, (StrictTransTables | HighNotPrecedence).WithoutLexerModes())
+	assert.Equal(t, Mode(0), (RealAsFloat | PipesAsConcat | AnsiQuotes | NoBackslashEscapes).WithoutLexerModes())
+
+	// the expanded ANSI combination keeps its runtime member
+	assert.Equal(t, OnlyFullGroupBy, Ansi.Expand().WithoutLexerModes())
+}

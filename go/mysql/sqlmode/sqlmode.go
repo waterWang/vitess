@@ -64,6 +64,23 @@ const maxMode Mode = 1<<33 - 1
 // their placeholder names but rejects the bits with ER_UNSUPPORTED_SQL_MODE.
 const removedModes Mode = 0x1003FF00
 
+// LexerModes are the modes that change how MySQL interprets SQL text: quoting and escaping
+// (ANSI_QUOTES, NO_BACKSLASH_ESCAPES), operator meaning and precedence (PIPES_AS_CONCAT,
+// HIGH_NOT_PRECEDENCE), type name aliasing (REAL_AS_FLOAT), and reserved function names
+// (IGNORE_SPACE); ANSI is the combination mode enabling several of them. These modes only
+// concern the interpretation of the *client's* SQL: queries vtgate sends to a backend are
+// always serialized in vtgate's canonical, default-lexer format, so a session's lexer
+// modes are stripped from the sql_mode transported to backends. That split is what allows
+// supporting these modes for incoming queries without backend query serialization ever
+// having to account for them.
+const LexerModes = RealAsFloat | PipesAsConcat | AnsiQuotes | IgnoreSpace | Ansi | NoBackslashEscapes | HighNotPrecedence
+
+// WithoutLexerModes returns the mode with all LexerModes removed — the value safe to send
+// to a backend alongside vtgate's canonically-formatted queries.
+func (m Mode) WithoutLexerModes() Mode {
+	return m &^ LexerModes
+}
+
 // modeNames lists all sql_mode set members in bit order, mirroring MySQL's sql_mode_names
 // typelib. The NOT_USED_* placeholders parse to their bit like in MySQL, where validation
 // then rejects them as removed modes.

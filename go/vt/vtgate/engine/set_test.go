@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/sqlmode"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -411,6 +412,22 @@ func TestSetTable(t *testing.T) {
 		expectedQueryLog: []string{},
 		expectedError:    "setting the ANSI sql_mode is unsupported",
 	}, {
+		testName:     "sql_mode set to IGNORE_SPACE is unsupported",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("IGNORE_SPACE"), collations.SystemCollation)},
+		},
+		expectedQueryLog: []string{},
+		expectedError:    "setting the IGNORE_SPACE sql_mode is unsupported",
+	}, {
+		testName:     "sql_mode set to HIGH_NOT_PRECEDENCE is unsupported",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("HIGH_NOT_PRECEDENCE"), collations.SystemCollation)},
+		},
+		expectedQueryLog: []string{},
+		expectedError:    "setting the HIGH_NOT_PRECEDENCE sql_mode is unsupported",
+	}, {
 		testName:     "sql_mode set to an unknown mode name",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
@@ -500,6 +517,8 @@ func TestValidateSQLModeValue(t *testing.T) {
 		{value: sqltypes.NewVarChar("STRICT_TRANS_TABLES,ANSI_QUOTES"), expectedErr: "setting the ANSI_QUOTES sql_mode is unsupported"},
 		{value: sqltypes.NewVarChar("PIPES_AS_CONCAT"), expectedErr: "setting the PIPES_AS_CONCAT sql_mode is unsupported"},
 		{value: sqltypes.NewVarChar("REAL_AS_FLOAT"), expectedErr: "setting the REAL_AS_FLOAT sql_mode is unsupported"},
+		{value: sqltypes.NewVarChar("IGNORE_SPACE"), expectedErr: "setting the IGNORE_SPACE sql_mode is unsupported"},
+		{value: sqltypes.NewVarChar("HIGH_NOT_PRECEDENCE"), expectedErr: "setting the HIGH_NOT_PRECEDENCE sql_mode is unsupported"},
 		// invalid values fail with MySQL's own error messages
 		{value: sqltypes.NewVarChar("BOGUS"), expectedErr: "Variable 'sql_mode' can't be set to the value of 'BOGUS'"},
 		{value: sqltypes.NewInt64(256), expectedErr: "sql_mode=0x00000100 is not supported."},
@@ -515,6 +534,16 @@ func TestValidateSQLModeValue(t *testing.T) {
 			assert.Equal(t, tt.expected, mode.String())
 		})
 	}
+}
+
+func TestUnsupportedSQLModesAreTheLexerModes(t *testing.T) {
+	// the rejected modes and the lexer modes stripped from backend transports must stay in
+	// sync: both describe "modes that change how SQL text is interpreted"
+	var combined sqlmode.Mode
+	for _, m := range unsupportedSQLModes {
+		combined |= m
+	}
+	assert.Equal(t, sqlmode.LexerModes, combined)
 }
 
 func TestSysVarSetErr(t *testing.T) {
