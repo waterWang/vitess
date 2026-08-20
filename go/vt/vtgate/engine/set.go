@@ -355,17 +355,14 @@ func (svsm *SysVarSQLMode) Execute(ctx context.Context, vcursor VCursor, env *ev
 	if err != nil {
 		return err
 	}
-	// vcursor.SQLMode() substitutes the configured default when the stored session value
-	// does not decode, so an unchanged mode only skips the transport below — the canonical
-	// value is stored unconditionally to repair undecodable or non-canonical session state
-	// (e.g. written by an older vtgate).
-	unchanged := false
-	if current, err := sqlmode.Parse(vcursor.SQLMode()); err == nil && current.Expand() == mode {
-		unchanged = true
-	}
+	// The canonical value is stored unconditionally — even when it matches the session's
+	// current value — to repair undecodable or non-canonical session state (e.g. written
+	// by an older vtgate).
 	encoded := sqltypes.EncodeStringSQL(mode.String())
 	vcursor.Session().SetSysVar(sysvars.SQLMode.Name, encoded)
-	if unchanged || vcursor.CanUseSetVar() {
+	if vcursor.CanUseSetVar() {
+		// every hint-capable query carries the session's sql_mode in a SET_VAR hint, so
+		// there is nothing to apply here
 		return nil
 	}
 	vcursor.Session().NeedsReservedConn()
@@ -373,6 +370,9 @@ func (svsm *SysVarSQLMode) Execute(ctx context.Context, vcursor VCursor, env *ev
 	if len(rss) == 0 {
 		return nil
 	}
+	// The statement is sent even when the value did not change: a previous SET may have
+	// updated the session but failed on some of these shard sessions, and a client retry
+	// must converge them instead of short-circuiting as a no-op.
 	queries := make([]*querypb.BoundQuery, len(rss))
 	for i := range rss {
 		queries[i] = &querypb.BoundQuery{

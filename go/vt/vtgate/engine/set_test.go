@@ -107,6 +107,7 @@ func TestSetTable(t *testing.T) {
 		execErr          error
 		mysqlVersion     string
 		disableSetVar    bool
+		shardSession     []*srvtopo.ResolvedShard
 	}
 
 	ks := &vindexes.Keyspace{Name: "ks", Sharded: true}
@@ -314,7 +315,7 @@ func TestSetTable(t *testing.T) {
 			`SET_VAR can be used`,
 		},
 	}, {
-		testName:     "sql_mode set to the session's current value stores the canonical value without a transport",
+		testName:     "sql_mode set to the session's current value is re-stored canonically",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
 			// the session default, jumbled and lowercased
@@ -322,6 +323,23 @@ func TestSetTable(t *testing.T) {
 		},
 		expectedQueryLog: []string{
 			`SysVar set with (sql_mode,'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION')`,
+			`SET_VAR can be used`,
+		},
+	}, {
+		testName:      "sql_mode set to the current value still converges open shard sessions when SET_VAR is unavailable",
+		mysqlVersion:  "8.0.0",
+		disableSetVar: true,
+		shardSession:  []*srvtopo.ResolvedShard{{Target: &querypb.Target{Keyspace: "ks", Shard: "-20"}}},
+		setOps: []SetOp{
+			// the session default: an unchanged value must still be sent, because a client
+			// retrying a partially-failed SET needs the statement to reach the shard
+			// sessions the previous attempt did not update
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("no_engine_substitution,only_full_group_by,strict_trans_tables,no_zero_in_date,no_zero_date,error_for_division_by_zero"), collations.SystemCollation)},
+		},
+		expectedQueryLog: []string{
+			`SysVar set with (sql_mode,'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION')`,
+			`Needs Reserved Conn`,
+			`ExecuteMultiShard ks.-20: set sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION' {} false false`,
 		},
 	}, {
 		testName:     "sql_mode set to a numeric value stores the canonical names",
@@ -448,6 +466,7 @@ func TestSetTable(t *testing.T) {
 				results:        tc.qr,
 				multiShardErrs: []error{tc.execErr},
 				disableSetVar:  tc.disableSetVar,
+				shardSession:   tc.shardSession,
 				parser:         parser,
 			}
 			_, err = set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
