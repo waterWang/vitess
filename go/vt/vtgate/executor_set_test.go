@@ -717,6 +717,23 @@ func TestSessionDefaultSQLMode(t *testing.T) {
 	assert.False(t, session2.InReservedConn())
 }
 
+func TestSessionSQLModeSeedingDisabled(t *testing.T) {
+	cfg := createExecutorConfigWithNormalizer()
+	cfg.SystemSettingsDisabled = true
+	executor, _, _, lookup, ctx := createExecutorEnvWithConfig(t, cfg)
+
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestUnsharded})
+
+	// a deployment that opted out of vtgate-managed system settings keeps its backends'
+	// configured sql_mode: no seeding, no SET_VAR hint, no forced settings connection
+	_, err := executorExecSession(ctx, executor, session, "select id from main1", nil)
+	require.NoError(t, err)
+	assert.NotContains(t, session.SystemVariables, "sql_mode")
+	assert.False(t, session.InReservedConn())
+	require.Len(t, lookup.Queries, 1)
+	assert.Equal(t, "select id from main1", lookup.Queries[0].Sql)
+}
+
 func TestSetSQLModeRepairsUndecodableSessionValue(t *testing.T) {
 	cfg := createExecutorConfigWithNormalizer()
 	cfg.SQLMode = "STRICT_TRANS_TABLES,NO_ZERO_DATE"

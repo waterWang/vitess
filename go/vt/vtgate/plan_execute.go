@@ -76,7 +76,7 @@ func (e *Executor) newExecute(
 	if bindVars == nil {
 		bindVars = make(map[string]*querypb.BindVariable)
 	}
-	safeSession.SeedSQLMode(e.config.SQLMode, e.canUseSetVar())
+	e.seedSQLMode(safeSession)
 
 	var (
 		vs                 = e.VSchema()

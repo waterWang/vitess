@@ -138,6 +138,16 @@ func (e *Executor) canUseSetVar() bool {
 	return e.vConfig.SetVarEnabled && e.env.Parser().IsMySQL80AndAbove()
 }
 
+// seedSQLMode gives the session its starting sql_mode, unless the deployment opted out of
+// vtgate-managed system settings via --enable-system-settings=false — those deployments
+// keep running queries under each backend's configured mode.
+func (e *Executor) seedSQLMode(safeSession *econtext.SafeSession) {
+	if e.config.SystemSettingsDisabled {
+		return
+	}
+	safeSession.SeedSQLMode(e.config.SQLMode, e.canUseSetVar())
+}
+
 // Executor is the engine that executes queries by utilizing
 // the abilities of the underlying vttablets.
 type (
@@ -155,6 +165,11 @@ type (
 		// SQLMode is the sql_mode every session starts with. Empty means the value of the
 		// --sql-mode flag (which defaults to config.DefaultSQLMode).
 		SQLMode string
+		// SystemSettingsDisabled reflects --enable-system-settings=false: the deployment
+		// opted out of vtgate-managed system settings, so sessions are not seeded with the
+		// default sql_mode and queries run under each backend's configured mode. The zero
+		// value preserves the default behavior (seeding enabled).
+		SystemSettingsDisabled bool
 	}
 
 	Executor struct {
@@ -1291,6 +1306,9 @@ func (e *Executor) fetchOrCreatePlan(
 	query, comments := sqlparser.SplitMarginComments(queryString)
 	vcursor, _ = e.newVCursor(safeSession, comments, logStats)
 
+	// The comment is injected into queries as a SET_VAR optimizer hint only when the
+	// target MySQL version supports it; the plan key discriminates by the session's system
+	// variables regardless (see buildPlanKey).
 	var setVarComment string
 	if e.canUseSetVar() {
 		setVarComment = vcursor.PrepareSetVarComment()
@@ -1298,7 +1316,7 @@ func (e *Executor) fetchOrCreatePlan(
 
 	var planKey engine.PlanKey
 	if preparedPlan {
-		planKey = buildPlanKey(ctx, vcursor, query, setVarComment)
+		planKey = buildPlanKey(ctx, vcursor, query)
 		plan, logStats.CachedPlan = e.plans.Get(planKey.Hash(), e.epoch.Load())
 	}
 
@@ -1469,7 +1487,7 @@ func (e *Executor) getCachedOrBuildPlan(
 	if planCachable && !ignoreCache {
 		if !preparedPlan {
 			// build Plan key
-			planKey = buildPlanKey(ctx, vcursor, query, setVarComment)
+			planKey = buildPlanKey(ctx, vcursor, query)
 		}
 		plan, cached, err = e.plans.GetOrLoad(planKey.Hash(), e.epoch.Load(), func() (*engine.Plan, error) {
 			return e.buildStatement(ctx, vcursor, query, stmt, reservedVars, bindVarNeeds, qh, paramsCount)
@@ -1480,7 +1498,7 @@ func (e *Executor) getCachedOrBuildPlan(
 	return plan, false, stmt, err
 }
 
-func buildPlanKey(ctx context.Context, vcursor *econtext.VCursorImpl, query string, setVarComment string) engine.PlanKey {
+func buildPlanKey(ctx context.Context, vcursor *econtext.VCursorImpl, query string) engine.PlanKey {
 	allDest := getDestinations(ctx, vcursor)
 
 	return engine.PlanKey{
@@ -1488,8 +1506,12 @@ func buildPlanKey(ctx context.Context, vcursor *econtext.VCursorImpl, query stri
 		TabletType:      vcursor.TabletType(),
 		Destination:     strings.Join(allDest, ","),
 		Query:           query,
-		SetVarComment:   setVarComment,
-		Collation:       vcursor.ConnCollation(),
+		// The session's system variables always discriminate the key — normalization
+		// rewrites variables the session carries into bind variables, so sessions with
+		// different variable sets produce different plans for the same query text. This
+		// holds even when no SET_VAR hint is injected (canUseSetVar false).
+		SetVarComment: vcursor.PrepareSetVarComment(),
+		Collation:     vcursor.ConnCollation(),
 	}
 }
 
@@ -1656,7 +1678,7 @@ func isValidPayloadSize(query string) bool {
 
 // Prepare executes a prepare statements.
 func (e *Executor) Prepare(ctx context.Context, method string, safeSession *econtext.SafeSession, sql string) (fld []*querypb.Field, paramsCount uint16, err error) {
-	safeSession.SeedSQLMode(e.config.SQLMode, e.canUseSetVar())
+	e.seedSQLMode(safeSession)
 	logStats := logstats.NewLogStats(ctx, method, sql, safeSession.GetSessionUUID(), nil, streamlog.GetQueryLogConfig())
 	fld, paramsCount, err = e.prepare(ctx, safeSession, sql, logStats)
 	logStats.Error = err

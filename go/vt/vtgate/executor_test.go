@@ -100,15 +100,16 @@ func TestPlanKey(t *testing.T) {
 		targetString          string
 		expectedPlanPrefixKey string
 		resolvedShard         []*srvtopo.ResolvedShard
-		setVarComment         string
+		sysVars               map[string]string
 	}
 
 	tests := []testCase{{
 		targetString:          "",
 		expectedPlanPrefixKey: "CurrentKeyspace: ks1, TabletType: PRIMARY, Destination: , Query: SELECT 1, SetVarComment: , Collation: 255",
 	}, {
-		setVarComment:         "sEtVaRcOmMeNt",
-		expectedPlanPrefixKey: "CurrentKeyspace: ks1, TabletType: PRIMARY, Destination: , Query: SELECT 1, SetVarComment: sEtVaRcOmMeNt, Collation: 255",
+		// the session's system variables discriminate the plan key
+		sysVars:               map[string]string{"sql_safe_updates": "1"},
+		expectedPlanPrefixKey: "CurrentKeyspace: ks1, TabletType: PRIMARY, Destination: , Query: SELECT 1, SetVarComment: SET_VAR(sql_safe_updates = 1), Collation: 255",
 	}, {
 		targetString:          "ks1@replica",
 		expectedPlanPrefixKey: "CurrentKeyspace: ks1, TabletType: REPLICA, Destination: , Query: SELECT 1, SetVarComment: , Collation: 255",
@@ -132,10 +133,10 @@ func TestPlanKey(t *testing.T) {
 	e.vschema = vschemaWith1KS
 	for i, tc := range tests {
 		t.Run(fmt.Sprintf("%d#%s", i, tc.targetString), func(t *testing.T) {
-			ss := econtext.NewSafeSession(&vtgatepb.Session{TargetString: tc.targetString})
+			ss := econtext.NewSafeSession(&vtgatepb.Session{TargetString: tc.targetString, SystemVariables: tc.sysVars})
 			resolver := &fakeResolver{resolveShards: tc.resolvedShard}
 			vc, _ := econtext.NewVCursorImpl(ss, makeComments(""), e, nil, e.vm, e.VSchema(), resolver, nil, nullResultsObserver{}, cfg, nil)
-			key := buildPlanKey(ctx, vc, "SELECT 1", tc.setVarComment)
+			key := buildPlanKey(ctx, vc, "SELECT 1")
 			require.Equal(t, tc.expectedPlanPrefixKey, key.DebugString(), "test case %d", i)
 		})
 	}
@@ -1700,7 +1701,7 @@ func assertCacheContains(t *testing.T, e *Executor, vc *econtext.VCursorImpl, sq
 			return true
 		})
 	} else {
-		h := buildPlanKey(t.Context(), vc, sql, "")
+		h := buildPlanKey(t.Context(), vc, sql)
 		plan, _ = e.plans.Get(h.Hash(), e.epoch.Load())
 	}
 	assert.NotNilf(t, plan, "plan not found for query: %s", sql)

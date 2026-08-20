@@ -191,6 +191,50 @@ func TestSystemVariablesMySQLBelow80(t *testing.T) {
 	utils.MustMatch(t, wantQueries, sbc1.Queries)
 }
 
+func TestSystemVariablesMySQLBelow80PreparedPlanKey(t *testing.T) {
+	executor, _, _, sbclookup, _ := createCustomExecutor(t, "{}", "5.7.0")
+	executor.config.Normalize = true
+
+	// prepared-statement plan keys are built from the raw query before normalization, so
+	// the session's system variables must discriminate the key: two sessions whose sysvar
+	// maps differ normalize the same input differently and must not share a cache entry —
+	// even on a pre-8.0 target version where no SET_VAR hint is injected
+	sessionA := econtext.NewAutocommitSession(&vtgatepb.Session{
+		EnableSystemSettings: true,
+		TargetString:         KsTestUnsharded,
+		SystemVariables:      map[string]string{"sql_safe_updates": "1"},
+	})
+	sessionB := econtext.NewAutocommitSession(&vtgatepb.Session{
+		EnableSystemSettings: true,
+		TargetString:         KsTestUnsharded,
+	})
+
+	// repeated executions get session A's plan admitted into the plan cache (the cache
+	// rejects an entry's first insertion), so session B's lookup would find it
+	sql := "select @@sql_safe_updates from main1"
+	for range 3 {
+		_, err := executor.Execute(t.Context(), nil, "TestExecute", sessionA, sql, map[string]*querypb.BindVariable{}, true)
+		require.NoError(t, err)
+	}
+	_, err := executor.Execute(t.Context(), nil, "TestExecute", sessionB, sql, map[string]*querypb.BindVariable{}, true)
+	require.NoError(t, err)
+
+	var selects []*querypb.BoundQuery
+	for _, q := range sbclookup.Queries {
+		if strings.HasPrefix(q.Sql, "select") {
+			selects = append(selects, q)
+		}
+	}
+	require.Len(t, selects, 4)
+	// session A carries the sysvar: it is resolved at the vtgate and sent as a bind variable
+	for _, q := range selects[:3] {
+		assert.Equal(t, "select :__vtsql_safe_updates as `@@sql_safe_updates` from main1", q.Sql)
+		assert.Contains(t, q.BindVariables, "__vtsql_safe_updates")
+	}
+	// session B does not: the variable is read from the backend
+	assert.Equal(t, "select @@sql_safe_updates from main1", selects[3].Sql)
+}
+
 func TestSystemVariablesWithSetVarDisabled(t *testing.T) {
 	executor, sbc1, _, _, _ := createExecutorEnv(t)
 	executor.config.Normalize = true
