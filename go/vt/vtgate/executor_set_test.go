@@ -717,6 +717,35 @@ func TestSessionDefaultSQLMode(t *testing.T) {
 	assert.False(t, session2.InReservedConn())
 }
 
+func TestSetSQLModeRepairsUndecodableSessionValue(t *testing.T) {
+	cfg := createExecutorConfigWithNormalizer()
+	cfg.SQLMode = "STRICT_TRANS_TABLES,NO_ZERO_DATE"
+	executor, _, _, lookup, ctx := createExecutorEnvWithConfig(t, cfg)
+
+	// gRPC clients own their session proto, so the stored sql_mode may not be a valid SQL
+	// string literal (e.g. state written by a different vtgate version)
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{
+		EnableSystemSettings: true,
+		TargetString:         KsTestUnsharded,
+		SystemVariables:      map[string]string{"sql_mode": "garbage"},
+	})
+
+	// every read surface substitutes the configured default for the undecodable value, so
+	// setting that same default must not be treated as a no-op: it must repair the stored
+	// value instead of leaving the garbage in place
+	_, err := executorExecSession(ctx, executor, session, "set sql_mode = 'no_zero_date,STRICT_TRANS_TABLES'", nil)
+	require.NoError(t, err)
+	require.Nil(t, lookup.Queries)
+	assert.Equal(t, "'STRICT_TRANS_TABLES,NO_ZERO_DATE'", session.SystemVariables["sql_mode"])
+	assert.False(t, session.InReservedConn())
+
+	// and the SET_VAR hint must carry the repaired value
+	_, err = executorExecSession(ctx, executor, session, "select id from main1", nil)
+	require.NoError(t, err)
+	require.Len(t, lookup.Queries, 1)
+	assert.Equal(t, "select /*+ SET_VAR(sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE') */ id from main1", lookup.Queries[0].Sql)
+}
+
 func TestSetVarShowVariables(t *testing.T) {
 	executor, _, _, sbc, ctx := createCustomExecutor(t, "{}", "8.0.0")
 	executor.config.Normalize = true

@@ -314,13 +314,15 @@ func TestSetTable(t *testing.T) {
 			`SET_VAR can be used`,
 		},
 	}, {
-		testName:     "sql_mode set to the session's current value is a no-op",
+		testName:     "sql_mode set to the session's current value stores the canonical value without a transport",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
 			// the session default, jumbled and lowercased
 			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("no_engine_substitution,only_full_group_by,strict_trans_tables,no_zero_in_date,no_zero_date,error_for_division_by_zero"), collations.SystemCollation)},
 		},
-		expectedQueryLog: []string{},
+		expectedQueryLog: []string{
+			`SysVar set with (sql_mode,'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION')`,
+		},
 	}, {
 		testName:     "sql_mode set to a numeric value stores the canonical names",
 		mysqlVersion: "8.0.0",

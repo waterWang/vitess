@@ -1292,7 +1292,7 @@ func (e *Executor) fetchOrCreatePlan(
 	vcursor, _ = e.newVCursor(safeSession, comments, logStats)
 
 	var setVarComment string
-	if e.vConfig.SetVarEnabled {
+	if e.canUseSetVar() {
 		setVarComment = vcursor.PrepareSetVarComment()
 	}
 

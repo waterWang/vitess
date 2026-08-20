@@ -355,14 +355,17 @@ func (svsm *SysVarSQLMode) Execute(ctx context.Context, vcursor VCursor, env *ev
 	if err != nil {
 		return err
 	}
-	// vcursor.SQLMode() is the session's current mode; if it does not parse (e.g. session
-	// state written by an older vtgate), treat the value as changed.
+	// vcursor.SQLMode() substitutes the configured default when the stored session value
+	// does not decode, so an unchanged mode only skips the transport below — the canonical
+	// value is stored unconditionally to repair undecodable or non-canonical session state
+	// (e.g. written by an older vtgate).
+	unchanged := false
 	if current, err := sqlmode.Parse(vcursor.SQLMode()); err == nil && current.Expand() == mode {
-		return nil
+		unchanged = true
 	}
 	encoded := sqltypes.EncodeStringSQL(mode.String())
 	vcursor.Session().SetSysVar(sysvars.SQLMode.Name, encoded)
-	if vcursor.CanUseSetVar() {
+	if unchanged || vcursor.CanUseSetVar() {
 		return nil
 	}
 	vcursor.Session().NeedsReservedConn()
@@ -373,8 +376,7 @@ func (svsm *SysVarSQLMode) Execute(ctx context.Context, vcursor VCursor, env *ev
 	queries := make([]*querypb.BoundQuery, len(rss))
 	for i := range rss {
 		queries[i] = &querypb.BoundQuery{
-			Sql:           fmt.Sprintf("set %s = %s", sysvars.SQLMode.Name, encoded),
-			BindVariables: env.BindVars,
+			Sql: fmt.Sprintf("set %s = %s", sysvars.SQLMode.Name, encoded),
 		}
 	}
 	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
