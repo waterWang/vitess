@@ -28,6 +28,7 @@
         - [Preparing a statement no longer starts an implicit transaction](#vtgate-prepare-no-implicit-tx)
         - [Stricter validation of SQL-level PREPARE statements](#vtgate-prepare-stricter-validation)
         - [Stricter PROXY protocol v1 header validation](#vtgate-proxy-protocol-v1-strictness)
+        - [MySQL-faithful validation and rejection of unsupported `sql_mode` values](#vtgate-sql-mode-rejection)
     - **[Reparent](#minor-changes-reparent)**
         - [`EmergencyReparentShard` no longer waits on replicas that cannot win the election](#ers-lagging-relay-log-wait)
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
@@ -269,6 +270,25 @@ Specification-conformant v1 headers, as emitted by HAProxy, AWS load balancers, 
 **Impact**: Deployments whose proxy emits one of the forms above — most notably the nginx stream module proxying between IPv6 clients and IPv4 upstreams — will have those connections rejected before the MySQL handshake. Configure the proxy to emit specification-conformant headers (for nginx, listen on a matching address family or on a v4-mapped socket so addresses are rendered in IPv6 form).
 
 See [#20733](https://github.com/vitessio/vitess/pull/20733) for details.
+
+#### <a id="vtgate-sql-mode-rejection"/>MySQL-faithful validation and rejection of unsupported `sql_mode` values</a>
+
+VTGate already rejected `SET sql_mode = ...` statements that enable a mode the Vitess parser does not support (`ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`, `PIPES_AS_CONCAT`, `REAL_AS_FLOAT`), but the check could be bypassed. VTGate now implements MySQL 8.x's `sql_mode` assignment semantics (verified against MySQL 8.0.46) and validates every assignment against them:
+
+- Setting an unsupported mode is rejected even when the underlying MySQL already runs with that mode, i.e. when the `SET` would not change the value. Previously such statements silently succeeded while VTGate mis-parsed the session's queries. The combination mode `ANSI` is rejected as well, since it enables `ANSI_QUOTES`, `PIPES_AS_CONCAT`, and `REAL_AS_FLOAT`.
+- Unknown mode names and invalid numeric values fail with MySQL's own errors: `ER_WRONG_VALUE_FOR_VAR` (1231) and, for the bits of modes removed in MySQL 8.0, `ER_UNSUPPORTED_SQL_MODE` (3899).
+- Numeric values are decoded against MySQL's `sql_mode` bitmask, so `SET sql_mode = 1048576` reports that `NO_BACKSLASH_ESCAPES` is unsupported, while valid numeric values are accepted.
+- Constant values — literals, but also constant expressions such as `CONCAT` over literals — are validated at planning time with no shard round trip, including when `--enable_system_settings` is disabled. Expressions referencing the current value (e.g. `CONCAT(@@sql_mode, '...')`) are validated at execution time, including on sessions targeting a specific shard (e.g. `USE ks:-80@primary`), which previously applied the value unchecked.
+- The session value is normalized the way MySQL normalizes it: combination modes are expanded, names are upper-cased and ordered by bit position, and numeric values map back to names. `SELECT @@sql_mode` through VTGate now returns the same canonical string MySQL would return (previously it echoed the raw text of the `SET`, e.g. lowercase names or the bare number).
+
+VTGate sessions now also start with a well-defined `sql_mode` instead of implicitly inheriting whatever each backend happens to be configured with. A new `--sql-mode` flag (named after MySQL's flag, validated the same way as a `SET sql_mode` statement) sets this session default, which defaults to MySQL 8.x's factory default — the mode Vitess-managed `mysqld` instances run with. As a result:
+
+- `SELECT @@sql_mode`, `SHOW VARIABLES LIKE 'sql_mode'`, and expressions referencing `@@sql_mode` are answered by VTGate from the session, never by asking an arbitrary shard — previously, reads and `SET sql_mode` change-detection queried one shard and assumed all backends agreed on `sql_mode`, which nothing guarantees in a multi-backend cluster.
+- `SET sql_mode = <expr>` is evaluated entirely at the VTGate, including expressions like `CONCAT(@@sql_mode, '...')`, with no shard round trip. Setting the session's current value is a no-op, and `SET` statements no longer force a reserved connection on MySQL 8.0+ where `SET_VAR` is available.
+- `@@global.sql_mode` resolves to the configured default (the `--sql-mode` value), never to a backend's global — in this model the VTGate owns the global `sql_mode`, so `SET sql_mode = @@global.sql_mode` restores the session default.
+- The session's `sql_mode` is applied to every query sent to the backends, whether or not the session ever set it: statements that can carry optimizer hints get a `SET_VAR(sql_mode = ...)` hint, and statements that cannot (e.g. DDL) run on a connection with the session's settings applied through the tablet's settings pool. Previously, sessions that never set `sql_mode` ran queries under whatever mode each backend happened to be configured with. Relatedly, the `SET_VAR` comment is now only placed in the top-level statement comment (where MySQL honors it) instead of also being duplicated into subqueries, and `vexplain`/`explain` hint the statement they wrap.
+
+**Impact**: Clients that issue `SET sql_mode` with an unsupported mode — even as a no-op matching the backend's existing `sql_mode` — will now receive an error, as will clients setting mode names the backend MySQL would itself reject. Such sessions were already unreliable, as VTGate parses queries without honoring these modes. Clients that read `@@sql_mode` back will see MySQL's canonical form instead of their original spelling, and sessions that never set `sql_mode` will see the configured session default rather than the value of whichever shard happened to answer. Deployments whose backends intentionally run a non-default global `sql_mode` should set `--sql-mode` to that value so VTGate's session semantics match their backends.
 
 ### <a id="minor-changes-reparent"/>Reparent</a>
 

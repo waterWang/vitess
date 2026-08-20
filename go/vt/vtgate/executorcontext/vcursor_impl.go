@@ -90,6 +90,10 @@ type (
 		WarnShardedOnly    bool
 		PlannerVersion     plancontext.PlannerVersion
 
+		// SQLMode is the sql_mode every session starts with, in canonical form. An empty
+		// value falls back to config.DefaultSQLMode, preserving existing behavior.
+		SQLMode string
+
 		PreventCrossKeyspaceReads bool
 
 		// DeniedSystemVariables is the set of system variable names (lowercased)
@@ -269,7 +273,7 @@ func (vc *VCursorImpl) PrepareSetVarComment() string {
 	var res []string
 	vc.Session().GetSystemVariables(func(k, v string) {
 		if sysvars.SupportsSetVar(k) {
-			if k == "sql_mode" && v == "''" {
+			if k == sysvars.SQLMode.Name && v == "''" {
 				// SET_VAR(sql_mode, '') is not accepted by MySQL, giving a warning:
 				// | Warning | 1064 | Optimizer hint syntax error near ''') */
 				v = "' '"
@@ -423,9 +427,15 @@ func (vc *VCursorImpl) TimeZone() *time.Location {
 	return vc.SafeSession.TimeZone()
 }
 
+// SQLMode returns the session's current sql_mode: the value the session has set, or the
+// configured default the session started with.
 func (vc *VCursorImpl) SQLMode() string {
-	// TODO: Implement return the current sql_mode.
-	// This is currently hardcoded to the default in MySQL 8.0.
+	if mode, ok := vc.SafeSession.SQLMode(); ok {
+		return mode
+	}
+	if vc.config.SQLMode != "" {
+		return vc.config.SQLMode
+	}
 	return config.DefaultSQLMode
 }
 
@@ -1106,10 +1116,11 @@ func (vc *VCursorImpl) CheckForReservedConnection(setVarComment string, stmt sql
 	}
 	switch stmt.(type) {
 	// If the statement supports optimizer hints or a transaction statement or a SET statement
-	// no reserved connection is needed
+	// or a USE statement (which never reaches a tablet), no reserved connection is needed.
+	// EXPLAIN and VEXPLAIN don't take hints themselves, but the statement they wrap does.
 	case *sqlparser.Begin, *sqlparser.Commit, *sqlparser.Rollback, *sqlparser.Savepoint,
 		*sqlparser.SRollback, *sqlparser.Release, *sqlparser.Set, *sqlparser.Show,
-		sqlparser.SupportOptimizerHint:
+		*sqlparser.Use, *sqlparser.ExplainStmt, *sqlparser.VExplainStmt, sqlparser.SupportOptimizerHint:
 	default:
 		vc.NeedsReservedConn()
 	}

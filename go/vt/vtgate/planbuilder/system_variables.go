@@ -82,6 +82,13 @@ func (pc *sysvarPlanCache) init(env *vtenv.Environment) {
 		pc.initForSettings(sysvars.CheckAndIgnore, buildSetOpCheckAndIgnore)
 		pc.initForSettings(sysvars.NotSupported, buildNotSupported)
 		pc.initForSettings(sysvars.VitessAware, buildSetOpVitessAware)
+
+		// sql_mode is evaluated and validated at the vtgate instead of on a reserved
+		// connection, so it overrides the generic UseReservedConn plan func.
+		pc.funcs[sysvars.SQLMode.Name] = buildSetOpSQLMode(setting{
+			name:          sysvars.SQLMode.Name,
+			supportSetVar: sysvars.SQLMode.SupportSetVar,
+		})
 	})
 }
 

@@ -23,10 +23,12 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -68,6 +70,28 @@ func TestSetSystemVariableAsString(t *testing.T) {
 		"SysVar set with (x,'foobar')",
 		"Needs Reserved Conn",
 		"ExecuteMultiShard ks.-20: set x = dummy_expr {} false false",
+	})
+}
+
+func TestSetSQLModeAppliedToOpenShardSessions(t *testing.T) {
+	set := &Set{
+		Ops: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("STRICT_ALL_TABLES"), collations.SystemCollation)},
+		},
+		Input: &SingleRow{},
+	}
+	vc := &loggingVCursor{
+		shards:        []string{"-20", "20-"},
+		shardSession:  []*srvtopo.ResolvedShard{{Target: &querypb.Target{Keyspace: "ks", Shard: "-20"}}},
+		disableSetVar: true,
+	}
+	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+
+	vc.ExpectLog(t, []string{
+		"SysVar set with (sql_mode,'STRICT_ALL_TABLES')",
+		"Needs Reserved Conn",
+		"ExecuteMultiShard ks.-20: set sql_mode = 'STRICT_ALL_TABLES' {} false false",
 	})
 }
 
@@ -280,263 +304,108 @@ func TestSetTable(t *testing.T) {
 			"123456",
 		)},
 	}, {
-		testName: "sql_mode no change - same",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:     "sql_mode",
-				Keyspace: &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:     "'a,b'",
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'a,b' new {} false false`,
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a,b|a,b",
-		)},
-	}, {
-		testName: "sql_mode no change - jumbled orig",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:     "sql_mode",
-				Keyspace: &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:     "'a,b'",
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'a,b' new {} false false`,
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"b,a|a,b",
-		)},
-	}, {
-		testName: "sql_mode no change - jumbled new",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:     "sql_mode",
-				Keyspace: &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:     "'b,a'",
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'b,a' new {} false false`,
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a,b|b,a",
-		)},
-	}, {
-		testName: "sql_mode no change - same mixed case",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:     "sql_mode",
-				Keyspace: &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:     "'B,a'",
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'B,a' new {} false false`,
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a,b|B,a",
-		)},
-	}, {
-		testName: "sql_mode no change - same multiple",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "'B,a,A,B,b,a'",
-				SupportSetVar: true,
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'B,a,A,B,b,a' new {} false false`,
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a,b|B,a,A,B,b,a",
-		)},
-	}, {
-		testName:     "sql_mode change - changed additional - MySQL57",
-		mysqlVersion: "5.7.9",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "'B,a,A,B,b,a,c'",
-				SupportSetVar: true,
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'B,a,A,B,b,a,c' new {} false false`,
-			"SysVar set with (sql_mode,'B,a,A,B,b,a,c')",
-			"Needs Reserved Conn",
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a,b|B,a,A,B,b,a,c",
-		)},
-	}, {
-		testName:     "sql_mode change - changed less - MySQL57",
-		mysqlVersion: "5.7.9",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "'B,b,B,b'",
-				SupportSetVar: true,
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'B,b,B,b' new {} false false`,
-			"SysVar set with (sql_mode,'B,b,B,b')",
-			"Needs Reserved Conn",
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a,b|B,b,B,b",
-		)},
-	}, {
-		testName: "sql_mode no change - empty list",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "''",
-				SupportSetVar: true,
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, '' new {} false false`,
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"|",
-		)},
-	}, {
-		testName:     "sql_mode change - empty orig - MySQL57",
-		mysqlVersion: "5.7.9",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "'a'",
-				SupportSetVar: true,
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'a' new {} false false`,
-			"SysVar set with (sql_mode,'a')",
-			"Needs Reserved Conn",
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"|a",
-		)},
-	}, {
-		testName: "sql_mode change - empty new",
-		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "''",
-				SupportSetVar: true,
-			},
-		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, '' new {} false false`,
-			"SysVar set with (sql_mode,'')",
-			"SET_VAR can be used",
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a|",
-		)},
-	}, {
-		testName:     "sql_mode change - empty orig - MySQL80",
+		testName:     "sql_mode set to a new value - SET_VAR",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "'a'",
-				SupportSetVar: true,
-			},
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("strict_trans_tables"), collations.SystemCollation)},
 		},
 		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'a' new {} false false`,
-			"SysVar set with (sql_mode,'a')",
-			"SET_VAR can be used",
+			`SysVar set with (sql_mode,'STRICT_TRANS_TABLES')`,
+			`SET_VAR can be used`,
 		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"|a",
-		)},
 	}, {
-		testName:     "sql_mode change to empty - non empty orig - MySQL80 - set_var allowed",
+		testName:     "sql_mode set to the session's current value is a no-op",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "''",
-				SupportSetVar: true,
-			},
+			// the session default, jumbled and lowercased
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("no_engine_substitution,only_full_group_by,strict_trans_tables,no_zero_in_date,no_zero_date,error_for_division_by_zero"), collations.SystemCollation)},
 		},
-		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, '' new {} false false`,
-			"SysVar set with (sql_mode,'')",
-			"SET_VAR can be used",
-		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"a|",
-		)},
+		expectedQueryLog: []string{},
 	}, {
-		testName:     "sql_mode change - empty orig - MySQL80 - SET_VAR disabled",
+		testName:     "sql_mode set to a numeric value stores the canonical names",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "'a'",
-				SupportSetVar: true,
-			},
+			&SysVarSQLMode{Expr: evalengine.NewLiteralInt(1<<21 | 1<<24)},
 		},
 		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'a' new {} false false`,
-			"SysVar set with (sql_mode,'a')",
-			"Needs Reserved Conn",
+			`SysVar set with (sql_mode,'STRICT_TRANS_TABLES,NO_ZERO_DATE')`,
+			`SET_VAR can be used`,
 		},
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"|a",
-		)},
+	}, {
+		testName:     "sql_mode combination mode is stored expanded",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("TRADITIONAL"), collations.SystemCollation)},
+		},
+		expectedQueryLog: []string{
+			`SysVar set with (sql_mode,'STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION')`,
+			`SET_VAR can be used`,
+		},
+	}, {
+		testName:     "sql_mode needs a reserved connection when SET_VAR is unavailable",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("STRICT_ALL_TABLES"), collations.SystemCollation)},
+		},
+		expectedQueryLog: []string{
+			`SysVar set with (sql_mode,'STRICT_ALL_TABLES')`,
+			`Needs Reserved Conn`,
+		},
 		disableSetVar: true,
 	}, {
-		testName:     "sql_mode set an unsupported mode",
+		testName:     "sql_mode set from a backend variable fetched through the input",
 		mysqlVersion: "8.0.0",
 		setOps: []SetOp{
-			&SysVarReservedConn{
-				Name:          "sql_mode",
-				Keyspace:      &vindexes.Keyspace{Name: "ks", Sharded: true},
-				Expr:          "'REAL_AS_FLOAT'",
-				SupportSetVar: true,
-			},
+			&SysVarSQLMode{Expr: evalengine.NewColumn(0, evalengine.Type{}, nil)},
+		},
+		qr: []*sqltypes.Result{sqltypes.MakeTestResult(
+			sqltypes.MakeTestFields("orig", "varchar"),
+			"STRICT_TRANS_TABLES,NO_ZERO_DATE",
+		)},
+		input: &Send{
+			Keyspace:          ks,
+			TargetDestination: key.DestinationAnyShard{},
+			Query:             "select @modes from dual",
+			SingleShardOnly:   true,
 		},
 		expectedQueryLog: []string{
-			`ResolveDestinations ks [] Destinations:DestinationKeyspaceID(00)`,
-			`ExecuteMultiShard ks.-20: select @@sql_mode orig, 'REAL_AS_FLOAT' new {} false false`,
+			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
+			`ExecuteMultiShard ks.-20: select @modes from dual {} false false`,
+			`SysVar set with (sql_mode,'STRICT_TRANS_TABLES,NO_ZERO_DATE')`,
+			`SET_VAR can be used`,
 		},
-		expectedError: "setting the REAL_AS_FLOAT sql_mode is unsupported",
-		qr: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("orig|new", "varchar|varchar"),
-			"|REAL_AS_FLOAT",
-		)},
-		disableSetVar: true,
+	}, {
+		testName:     "sql_mode set to an unsupported mode",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("NO_BACKSLASH_ESCAPES"), collations.SystemCollation)},
+		},
+		expectedQueryLog: []string{},
+		expectedError:    "setting the NO_BACKSLASH_ESCAPES sql_mode is unsupported",
+	}, {
+		testName:     "sql_mode set to the ANSI combination mode bit",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralInt(1 << 18)},
+		},
+		expectedQueryLog: []string{},
+		expectedError:    "setting the ANSI sql_mode is unsupported",
+	}, {
+		testName:     "sql_mode set to an unknown mode name",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralString([]byte("BOGUS"), collations.SystemCollation)},
+		},
+		expectedQueryLog: []string{},
+		expectedError:    "Variable 'sql_mode' can't be set to the value of 'BOGUS'",
+	}, {
+		testName:     "sql_mode set to a removed mode bit",
+		mysqlVersion: "8.0.0",
+		setOps: []SetOp{
+			&SysVarSQLMode{Expr: evalengine.NewLiteralInt(256)},
+		},
+		expectedQueryLog: []string{},
+		expectedError:    "sql_mode=0x00000100 is not supported.",
 	}, {
 		testName:     "default_week_format change - empty orig - MySQL80",
 		mysqlVersion: "8.0.0",
@@ -588,6 +457,41 @@ func TestSetTable(t *testing.T) {
 
 			vc.ExpectLog(t, tc.expectedQueryLog)
 			vc.ExpectWarnings(t, tc.expectedWarning)
+		})
+	}
+}
+
+func TestValidateSQLModeValue(t *testing.T) {
+	tests := []struct {
+		value       sqltypes.Value
+		expected    string
+		expectedErr string
+	}{
+		{value: sqltypes.NewVarChar(""), expected: ""},
+		{value: sqltypes.NewVarChar("no_zero_date,STRICT_TRANS_TABLES"), expected: "STRICT_TRANS_TABLES,NO_ZERO_DATE"},
+		{value: sqltypes.NewVarChar("TRADITIONAL"), expected: "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION"},
+		{value: sqltypes.NewInt64(1 << 21), expected: "STRICT_TRANS_TABLES"},
+		{value: sqltypes.NewInt64(0), expected: ""},
+		{value: sqltypes.NewVarChar("ANSI"), expectedErr: "setting the ANSI sql_mode is unsupported"},
+		{value: sqltypes.NewInt64(1 << 18), expectedErr: "setting the ANSI sql_mode is unsupported"},
+		{value: sqltypes.NewVarChar("no_backslash_escapes"), expectedErr: "setting the NO_BACKSLASH_ESCAPES sql_mode is unsupported"},
+		{value: sqltypes.NewUint64(1 << 20), expectedErr: "setting the NO_BACKSLASH_ESCAPES sql_mode is unsupported"},
+		{value: sqltypes.NewVarChar("STRICT_TRANS_TABLES,ANSI_QUOTES"), expectedErr: "setting the ANSI_QUOTES sql_mode is unsupported"},
+		{value: sqltypes.NewVarChar("PIPES_AS_CONCAT"), expectedErr: "setting the PIPES_AS_CONCAT sql_mode is unsupported"},
+		{value: sqltypes.NewVarChar("REAL_AS_FLOAT"), expectedErr: "setting the REAL_AS_FLOAT sql_mode is unsupported"},
+		// invalid values fail with MySQL's own error messages
+		{value: sqltypes.NewVarChar("BOGUS"), expectedErr: "Variable 'sql_mode' can't be set to the value of 'BOGUS'"},
+		{value: sqltypes.NewInt64(256), expectedErr: "sql_mode=0x00000100 is not supported."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value.String(), func(t *testing.T) {
+			mode, err := ValidateSQLModeValue(tt.value)
+			if tt.expectedErr != "" {
+				require.EqualError(t, err, tt.expectedErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, mode.String())
 		})
 	}
 }

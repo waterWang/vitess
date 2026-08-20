@@ -685,6 +685,41 @@ func (session *SafeSession) HasSystemVariables() (found bool) {
 	return
 }
 
+// SeedSQLMode initializes the session's sql_mode with the given default when the session
+// does not carry one yet. This makes every query run under the sql_mode the vtgate reports
+// to the client — via a SET_VAR query hint, or via the connection settings when SET_VAR is
+// unavailable (canUseSetVar false) — instead of whatever mode each backend happens to be
+// configured with.
+func (session *SafeSession) SeedSQLMode(defaultSQLMode string, canUseSetVar bool) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.SystemVariables == nil {
+		session.SystemVariables = make(map[string]string)
+	}
+	if _, ok := session.SystemVariables[sysvars.SQLMode.Name]; !ok {
+		session.SystemVariables[sysvars.SQLMode.Name] = sqltypes.EncodeStringSQL(defaultSQLMode)
+	}
+	if !canUseSetVar {
+		session.Session.InReservedConn = true
+	}
+}
+
+// SQLMode returns the session's sql_mode value, if the session has set one.
+func (session *SafeSession) SQLMode() (string, bool) {
+	session.mu.Lock()
+	modeSQL, ok := session.SystemVariables[sysvars.SQLMode.Name]
+	session.mu.Unlock()
+
+	if !ok {
+		return "", false
+	}
+	mode, err := sqltypes.DecodeStringSQL(modeSQL)
+	if err != nil {
+		return "", false
+	}
+	return mode, true
+}
+
 func (session *SafeSession) TimeZone() *time.Location {
 	session.mu.Lock()
 	zoneSQL, ok := session.SystemVariables["time_zone"]

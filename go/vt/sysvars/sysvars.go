@@ -51,6 +51,10 @@ const (
 	SCLower
 )
 
+// GlobalSQLMode is the pseudo system variable name used to resolve @@global.sql_mode at
+// the vtgate: it maps to the configured default sql_mode, never to a backend's value.
+const GlobalSQLMode = "global_sql_mode"
+
 // System Settings
 var (
 	on      = "1"
@@ -60,6 +64,7 @@ var (
 	ForeignKeyChecks = "foreign_key_checks"
 
 	Autocommit                  = SystemVariable{Name: "autocommit", IsBoolean: true, Default: on}
+	SQLMode                     = SystemVariable{Name: "sql_mode", SupportSetVar: true}
 	Charset                     = SystemVariable{Name: "charset", Default: utf8mb4, IdentifierAsString: true}
 	ClientFoundRows             = SystemVariable{Name: "client_found_rows", IsBoolean: true, Default: off}
 	SessionEnableSystemSettings = SystemVariable{Name: "enable_system_settings", IsBoolean: true, Default: on}
@@ -222,7 +227,7 @@ var (
 		{Name: "show_old_temporals", IsBoolean: true},
 		{Name: "sort_buffer_size", SupportSetVar: true},
 		{Name: "sql_big_selects", IsBoolean: true, SupportSetVar: true},
-		{Name: "sql_mode", SupportSetVar: true},
+		SQLMode,
 		{Name: "sql_notes", IsBoolean: true},
 		{Name: "sql_quote_show_create", IsBoolean: true},
 		{Name: "sql_safe_updates", IsBoolean: true, SupportSetVar: true},

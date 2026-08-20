@@ -20,9 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
+	"vitess.io/vitess/go/mysql/sqlmode"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/log"
@@ -90,13 +90,46 @@ type (
 		Expr evalengine.Expr
 	}
 
+	// SysVarSQLMode implements the SetOp interface for the sql_mode system variable. The
+	// value is evaluated and validated at the vtgate against the session's current
+	// sql_mode, and the session stores the canonical form MySQL would report back.
+	SysVarSQLMode struct {
+		Expr evalengine.Expr
+	}
+
 	// VitessMetadata implements the SetOp interface and will write the changes variable into the topo server
 	VitessMetadata struct {
 		Name, Value string
 	}
 )
 
-var unsupportedSQLModes = []string{"ANSI_QUOTES", "NO_BACKSLASH_ESCAPES", "PIPES_AS_CONCAT", "REAL_AS_FLOAT"}
+// unsupportedSQLModes are the sql_mode values that change how MySQL parses queries in ways
+// the Vitess parser does not support. ANSI is listed first so that the combination mode is
+// reported under its own name rather than that of one of its members.
+var unsupportedSQLModes = []sqlmode.Mode{
+	sqlmode.Ansi,
+	sqlmode.AnsiQuotes,
+	sqlmode.NoBackslashEscapes,
+	sqlmode.PipesAsConcat,
+	sqlmode.RealAsFloat,
+}
+
+// ValidateSQLModeValue parses and validates an sql_mode assignment value the way MySQL does,
+// and additionally rejects modes the Vitess parser does not support. It returns the expanded
+// mode, whose String form is the canonical value MySQL would report back for @@sql_mode.
+func ValidateSQLModeValue(value sqltypes.Value) (sqlmode.Mode, error) {
+	mode, err := sqlmode.FromValue(value)
+	if err != nil {
+		return 0, err
+	}
+	expanded := mode.Expand()
+	for _, unsupported := range unsupportedSQLModes {
+		if expanded&unsupported != 0 {
+			return 0, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "setting the %s sql_mode is unsupported", unsupported)
+		}
+	}
+	return expanded, nil
+}
 
 var _ Primitive = (*Set)(nil)
 
@@ -294,11 +327,62 @@ func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCu
 	return vterrors.Aggregate(errs)
 }
 
+var _ SetOp = (*SysVarSQLMode)(nil)
+
+// MarshalJSON provides the type to SetOp for plan json
+func (svsm *SysVarSQLMode) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type string
+		Expr string
+	}{
+		Type: "SysVarSQLMode",
+		Expr: sqlparser.String(svsm.Expr),
+	})
+}
+
+// VariableName implements the SetOp interface method
+func (svsm *SysVarSQLMode) VariableName() string {
+	return sysvars.SQLMode.Name
+}
+
+// Execute implements the SetOp interface method
+func (svsm *SysVarSQLMode) Execute(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) error {
+	result, err := env.Evaluate(svsm.Expr)
+	if err != nil {
+		return err
+	}
+	mode, err := ValidateSQLModeValue(result.Value(vcursor.ConnCollation()))
+	if err != nil {
+		return err
+	}
+	// vcursor.SQLMode() is the session's current mode; if it does not parse (e.g. session
+	// state written by an older vtgate), treat the value as changed.
+	if current, err := sqlmode.Parse(vcursor.SQLMode()); err == nil && current.Expand() == mode {
+		return nil
+	}
+	encoded := sqltypes.EncodeStringSQL(mode.String())
+	vcursor.Session().SetSysVar(sysvars.SQLMode.Name, encoded)
+	if vcursor.CanUseSetVar() {
+		return nil
+	}
+	vcursor.Session().NeedsReservedConn()
+	rss := vcursor.Session().ShardSession()
+	if len(rss) == 0 {
+		return nil
+	}
+	queries := make([]*querypb.BoundQuery, len(rss))
+	for i := range rss {
+		queries[i] = &querypb.BoundQuery{
+			Sql:           fmt.Sprintf("set %s = %s", sysvars.SQLMode.Name, encoded),
+			BindVariables: env.BindVars,
+		}
+	}
+	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
+	return vterrors.Aggregate(errs)
+}
+
 func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor VCursor, res *evalengine.ExpressionEnv) (bool, error) {
 	sysVarExprValidationQuery := fmt.Sprintf("select %s from dual where @@%s != %s", svs.Expr, svs.Name, svs.Expr)
-	if svs.Name == "sql_mode" {
-		sysVarExprValidationQuery = fmt.Sprintf("select @@%s orig, %s new", svs.Name, svs.Expr)
-	}
 	rss, _, err := vcursor.ResolveDestinations(ctx, svs.Keyspace.Name, nil, []key.ShardDestination{key.DestinationKeyspaceID{0}})
 	if err != nil {
 		return false, err
@@ -312,18 +396,7 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 		return false, nil
 	}
 
-	var value sqltypes.Value
-	if svs.Name == "sql_mode" {
-		changed, value, err = sqlModeChangedValue(qr)
-		if err != nil {
-			return false, err
-		}
-		if !changed {
-			return false, nil
-		}
-	} else {
-		value = qr.Rows[0][0]
-	}
+	value := qr.Rows[0][0]
 	var buf strings.Builder
 	value.EncodeSQL(&buf)
 	s := buf.String()
@@ -336,55 +409,6 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 		return true, nil
 	}
 	return false, nil
-}
-
-func sqlModeChangedValue(qr *sqltypes.Result) (bool, sqltypes.Value, error) {
-	if len(qr.Fields) != 2 {
-		return false, sqltypes.Value{}, nil
-	}
-	if len(qr.Rows[0]) != 2 {
-		return false, sqltypes.Value{}, nil
-	}
-	orig := qr.Rows[0][0].ToString()
-	newVal := qr.Rows[0][1].ToString()
-
-	origArr := strings.Split(orig, ",")
-	// Keep track of if the value is seen or not.
-	origMap := map[string]bool{}
-	for _, oVal := range origArr {
-		// Default is not seen.
-		origMap[strings.ToUpper(oVal)] = true
-	}
-	uniqOrigVal := len(origMap)
-	origValSeen := 0
-
-	changed := false
-	newValArr := strings.Split(newVal, ",")
-	unsupportedMode := ""
-	for _, nVal := range newValArr {
-		nVal = strings.ToUpper(nVal)
-		if slices.Contains(unsupportedSQLModes, nVal) {
-			unsupportedMode = nVal
-		}
-		notSeen, exists := origMap[nVal]
-		if !exists {
-			changed = true
-			break
-		}
-		if exists && notSeen {
-			// Value seen. Turn it off
-			origMap[nVal] = false
-			origValSeen++
-		}
-	}
-	if !changed && uniqOrigVal != origValSeen {
-		changed = true
-	}
-	if changed && unsupportedMode != "" {
-		return false, sqltypes.Value{}, vterrors.Errorf(vtrpcpb.Code_UNIMPLEMENTED, "setting the %s sql_mode is unsupported", unsupportedMode)
-	}
-
-	return changed, qr.Rows[0][1], nil
 }
 
 var _ SetOp = (*SysVarSetAware)(nil)

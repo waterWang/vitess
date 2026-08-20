@@ -38,6 +38,7 @@ import (
 	"vitess.io/vitess/go/cache/theine"
 	"vitess.io/vitess/go/mysql/capabilities"
 	"vitess.io/vitess/go/mysql/collations"
+	mysqlconfig "vitess.io/vitess/go/mysql/config"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/stats"
@@ -98,14 +99,43 @@ const (
 )
 
 func init() {
-	registerTabletTypeFlag := func(fs *pflag.FlagSet) {
+	registerExecutorFlags := func(fs *pflag.FlagSet) {
 		utils.SetFlagVar(fs, (*topoproto.TabletTypeFlag)(&defaultTabletType), "default-tablet-type", "The default tablet type to set for queries, when one is not explicitly selected.")
+		utils.SetFlagVar(fs, &defaultSQLMode, "sql-mode", "The sql_mode every session starts with. The value is validated like a SET sql_mode statement, so modes unsupported by the Vitess parser are rejected.")
 	}
 
-	servenv.OnParseFor("vtgate", registerTabletTypeFlag)
-	servenv.OnParseFor("vtgateclienttest", registerTabletTypeFlag)
-	servenv.OnParseFor("vtcombo", registerTabletTypeFlag)
-	servenv.OnParseFor("vtexplain", registerTabletTypeFlag)
+	servenv.OnParseFor("vtgate", registerExecutorFlags)
+	servenv.OnParseFor("vtgateclienttest", registerExecutorFlags)
+	servenv.OnParseFor("vtcombo", registerExecutorFlags)
+	servenv.OnParseFor("vtexplain", registerExecutorFlags)
+}
+
+// sqlModeFlag is a pflag.Value that validates a MySQL sql_mode list the same way a
+// SET sql_mode statement is validated, and stores it in canonical form.
+type sqlModeFlag struct {
+	mode string
+}
+
+func (s *sqlModeFlag) String() string { return s.mode }
+
+func (s *sqlModeFlag) Type() string { return "string" }
+
+func (s *sqlModeFlag) Set(v string) error {
+	mode, err := engine.ValidateSQLModeValue(sqltypes.NewVarChar(v))
+	if err != nil {
+		return err
+	}
+	s.mode = mode.String()
+	return nil
+}
+
+var defaultSQLMode = sqlModeFlag{mode: mysqlconfig.DefaultSQLMode}
+
+// canUseSetVar returns whether queries can carry system variables in SET_VAR optimizer
+// hints, the preferred way to apply the session's sql_mode to backend queries. When it is
+// unavailable, the sql_mode travels through the connection settings instead.
+func (e *Executor) canUseSetVar() bool {
+	return e.vConfig.SetVarEnabled && e.env.Parser().IsMySQL80AndAbove()
 }
 
 // Executor is the engine that executes queries by utilizing
@@ -122,6 +152,9 @@ type (
 		PreventCrossKeyspaceReads bool
 		WarmingReadsPercent       int
 		QueryLogToFile            string
+		// SQLMode is the sql_mode every session starts with. Empty means the value of the
+		// --sql-mode flag (which defaults to config.DefaultSQLMode).
+		SQLMode string
 	}
 
 	Executor struct {
@@ -193,6 +226,15 @@ func NewExecutor(
 	pv plancontext.PlannerVersion,
 	ddlConfig dynamicconfig.DDL,
 ) *Executor {
+	if eConfig.SQLMode == "" {
+		eConfig.SQLMode = defaultSQLMode.mode
+	} else {
+		mode, err := engine.ValidateSQLModeValue(sqltypes.NewVarChar(eConfig.SQLMode))
+		if err != nil {
+			panic(fmt.Sprintf("bug: ExecutorConfig.SQLMode is invalid: %v", err))
+		}
+		eConfig.SQLMode = mode.String()
+	}
 	e := &Executor{
 		config:      eConfig,
 		exporter:    servenv.NewExporter(eConfig.Name, ""),
@@ -650,6 +692,10 @@ func (e *Executor) addNeededBindVars(vcursor *econtext.VCursorImpl, bindVarNeeds
 			bindVars[key] = sqltypes.StringBindVariable(servenv.AppVersion.String())
 		case sysvars.Socket.Name:
 			bindVars[key] = sqltypes.StringBindVariable(mysqlSocketPath())
+		case sysvars.SQLMode.Name:
+			bindVars[key] = sqltypes.StringBindVariable(vcursor.SQLMode())
+		case sysvars.GlobalSQLMode:
+			bindVars[key] = sqltypes.StringBindVariable(e.config.SQLMode)
 		default:
 			if value, hasSysVar := session.SystemVariables[sysVar]; hasSysVar {
 				expr, err := e.env.Parser().ParseExpr(value)
@@ -1610,6 +1656,7 @@ func isValidPayloadSize(query string) bool {
 
 // Prepare executes a prepare statements.
 func (e *Executor) Prepare(ctx context.Context, method string, safeSession *econtext.SafeSession, sql string) (fld []*querypb.Field, paramsCount uint16, err error) {
+	safeSession.SeedSQLMode(e.config.SQLMode, e.canUseSetVar())
 	logStats := logstats.NewLogStats(ctx, method, sql, safeSession.GetSessionUUID(), nil, streamlog.GetQueryLogConfig())
 	fld, paramsCount, err = e.prepare(ctx, safeSession, sql, logStats)
 	logStats.Error = err
@@ -1693,6 +1740,7 @@ func (e *Executor) initVConfig(warnOnShardedOnly bool, pv plancontext.PlannerVer
 		MaxMemoryRows: maxMemoryRows,
 
 		SetVarEnabled:         setVarEnabled,
+		SQLMode:               e.config.SQLMode,
 		DeniedSystemVariables: buildDeniedSystemVariables(deniedSystemVariables),
 		EnableViews:           enableViews,
 		ForeignKeyMode:        fkMode(foreignKeyMode),

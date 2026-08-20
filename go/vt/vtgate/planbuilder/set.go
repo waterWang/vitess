@@ -200,6 +200,55 @@ func buildSetOpReservedConn(s setting) planFunc {
 	}
 }
 
+// buildSetOpSQLMode plans SET statements for the sql_mode system variable. The value is
+// evaluated entirely at the vtgate: references to @@sql_mode resolve to the session's
+// current value and @@global.sql_mode to the configured default, so only expressions
+// referencing backend state are fetched from a shard through the Set primitive's input.
+// Constant values are validated at planning time, so that an invalid constant fails the
+// whole SET statement before any assignment is applied, like in MySQL.
+func buildSetOpSQLMode(s setting) planFunc {
+	return func(expr *sqlparser.SetExpr, vschema plancontext.VSchema, ec *expressionConverter) (engine.SetOp, error) {
+		if _, isDefault := expr.Expr.(*sqlparser.Default); isDefault {
+			return nil, vterrors.VT12001(fmt.Sprintf(defaultNotSupportedErrFmt, expr.Var.Name))
+		}
+		if !vschema.SysVarSetEnabled() {
+			if evalExpr, err := evalengine.Translate(expr.Expr, &evalengine.Config{
+				Collation:   vschema.ConnCollation(),
+				Environment: vschema.Environment(),
+			}); err == nil {
+				if err := validateConstantSQLMode(evalExpr, vschema); err != nil {
+					return nil, err
+				}
+			}
+			return planSysVarCheckIgnore(expr, vschema, s.boolean)
+		}
+		evalExpr, err := ec.convert(expr.Expr, false /*boolean*/, true /*identifierAsString*/)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateConstantSQLMode(evalExpr, vschema); err != nil {
+			return nil, err
+		}
+		return &engine.SysVarSQLMode{Expr: evalExpr}, nil
+	}
+}
+
+// validateConstantSQLMode rejects invalid or unsupported sql_mode values at planning time
+// when the expression is a constant. Non-constant expressions are validated at execution
+// time by the SysVarSQLMode primitive.
+func validateConstantSQLMode(evalExpr evalengine.Expr, vschema plancontext.VSchema) error {
+	lit, ok := evalExpr.(*evalengine.Literal)
+	if !ok {
+		return nil
+	}
+	res, err := evalengine.EmptyExpressionEnv(vschema.Environment()).Evaluate(lit)
+	if err != nil {
+		return nil
+	}
+	_, err = engine.ValidateSQLModeValue(res.Value(vschema.ConnCollation()))
+	return err
+}
+
 func provideAppliedCase(value string, storageCase sysvars.StorageCase) string {
 	switch storageCase {
 	case sysvars.SCUpper:
